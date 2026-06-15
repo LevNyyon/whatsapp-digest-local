@@ -12,7 +12,7 @@ It runs entirely on your own machine. There is **no send function** in the code.
 
 WhatsApp Digest is an [MCP](https://modelcontextprotocol.io) server. It holds a WhatsApp Web session locally and exposes your messages to your AI assistant as a few read-only tools. The assistant does the thinking: it writes the brief, or searches your history for whatever you ask about. You add it to your AI app once, link your phone once, and then ask.
 
-It is the open, minimal core of a much larger operator hub, given away free.
+It is the open, minimal core of a much larger operator hub, [Nyyon](https://nyyon.com), given away free.
 
 ## What it does
 
