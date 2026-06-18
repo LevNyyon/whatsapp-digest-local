@@ -1,5 +1,7 @@
 # WhatsApp Digest (local)
 
+![WhatsApp Digest — your WhatsApp, read by your AI](assets/cover.png)
+
 A small, **local, read-only** assistant for your AI app. It turns your recent WhatsApp chats into a short, prioritized digest, and it lets you search your whole history in plain language.
 
 Ask for a digest and you get back what needs a reply, what is time-sensitive, and what is just noise, plus the top few things to handle today. Or ask a question like *"where did I discuss the lease"* and it searches your chats and returns only the messages that matter.
