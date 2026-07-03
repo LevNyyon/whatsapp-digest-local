@@ -59,6 +59,13 @@ const QR_PAGE = `<!doctype html>
     try {
       const d = await (await fetch('/qr-status')).json();
       const qr = document.getElementById('qr'), st = document.getElementById('status');
+      if (d.error) {
+        qr.innerHTML = '<div style="font-size:40px">⚠️</div>';
+        const safe = d.error.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])).replace(/\\n/g, '<br>');
+        st.innerHTML = '<span style="color:#b00020">' + safe + '</span>';
+        setTimeout(tick, 2500);
+        return;
+      }
       if (d.state === 'ready') {
         qr.innerHTML = '<div style="font-size:64px">✓</div>';
         st.innerHTML = '<span class="ok">Linked! Close this tab and go back to Claude.</span>';
@@ -123,7 +130,7 @@ const server = http.createServer(async (req, res) => {
             qrImage = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
           } catch {}
         }
-        return sendJson(res, 200, { state: s.state, qrImage });
+        return sendJson(res, 200, { state: s.state, qrImage, error: s.error || null });
       }
       case '/chats':
         return sendJson(

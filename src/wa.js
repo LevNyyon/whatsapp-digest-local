@@ -25,6 +25,7 @@ const WEB_VERSION_REMOTE = `https://raw.githubusercontent.com/wppconnect-team/wa
 let client = null;
 let state = 'idle'; // idle | loading | qr | ready | auth_failure
 let lastQr = null; // raw QR string from WhatsApp
+let lastError = null; // last human-actionable failure (e.g. browser won't launch)
 let readyWaiters = [];
 let lastOnQr = null; // remembered QR callback, reused on auto-reconnect
 let reconnectTimer = null;
@@ -52,7 +53,7 @@ function setState(s) {
 }
 
 export function getState() {
-  return { state, hasQr: !!lastQr, linked: hasSavedSession() };
+  return { state, hasQr: !!lastQr, linked: hasSavedSession(), error: lastError };
 }
 
 export function getLastQr() {
@@ -79,6 +80,55 @@ export function hasSavedSession() {
   }
 }
 
+// Prefer a browser the user already has over puppeteer's separate ~150MB
+// Chromium download. This keeps the install light (PUPPETEER_SKIP_DOWNLOAD=1
+// still works) and sidesteps the #1 fresh-install failure: a Chromium that
+// never downloaded or won't launch. Override with PUPPETEER_EXECUTABLE_PATH or
+// WA_CHROME_PATH. Returns null when none found, so puppeteer falls back to its
+// own bundled Chromium.
+export function _findSystemChrome(platform = process.platform, exists = fs.existsSync) {
+  const override = process.env.PUPPETEER_EXECUTABLE_PATH || process.env.WA_CHROME_PATH;
+  if (override) return override; // trust it even if our existence check can't see it
+  const byPlatform = {
+    darwin: [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ],
+    win32: [
+      `${process.env.ProgramFiles || 'C:\\Program Files'}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${process.env.LOCALAPPDATA || ''}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'}\\Microsoft\\Edge\\Application\\msedge.exe`,
+    ],
+    linux: [
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+      '/snap/bin/chromium',
+    ],
+  };
+  const candidates = byPlatform[platform] || byPlatform.linux;
+  return candidates.find((p) => p && exists(p)) || null;
+}
+
+// Turn a raw puppeteer launch failure into something a human can act on.
+// Without this the QR page just spins on "Waiting…" forever and the cause is
+// invisible, which is exactly how a fresh install fails silently.
+export function _browserLaunchHint(msg) {
+  if (/Could not find|Failed to launch|Executable doesn't exist|ENOENT|spawn|browser process/i.test(msg)) {
+    return (
+      `Browser failed to launch: ${msg}\n` +
+      `Fix: install Google Chrome, or run "npx puppeteer browsers install chrome" ` +
+      `in the whatsapp-digest folder, then fully restart.`
+    );
+  }
+  return msg;
+}
+
 // Lazily create and start the WhatsApp client. Safe to call repeatedly.
 export function ensureClient(onQr) {
   if (onQr) lastOnQr = onQr;
@@ -87,10 +137,16 @@ export function ensureClient(onQr) {
   cleanupProfile();
   setState('loading');
 
+  const chromePath = _findSystemChrome();
+  console.error(
+    `[wa] browser: ${chromePath || 'puppeteer bundled Chromium (no system Chrome found)'}`
+  );
+
   client = new Client({
     authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
     puppeteer: {
       headless: true,
+      ...(chromePath ? { executablePath: chromePath } : {}),
       args: ['--no-sandbox', '--disable-setuid-sandbox'],
     },
     webVersionCache: {
@@ -106,6 +162,7 @@ export function ensureClient(onQr) {
   client.on('qr', (qr) => {
     console.error('[wa] qr received (scan it)');
     lastQr = qr;
+    lastError = null; // got far enough to show a QR; clear any stale launch error
     setState('qr');
     if (lastOnQr) lastOnQr(qr);
   });
@@ -123,6 +180,7 @@ export function ensureClient(onQr) {
   client.on('ready', () => {
     console.error('[wa] ready');
     lastQr = null;
+    lastError = null;
     reconnectAttempts = 0;
     writeMarker();
     setState('ready');
@@ -138,7 +196,9 @@ export function ensureClient(onQr) {
   });
 
   client.initialize().catch((e) => {
-    console.error('[wa] initialize error:', e?.message || e);
+    const msg = e?.message || String(e);
+    console.error('[wa] initialize error:', msg);
+    lastError = _browserLaunchHint(msg); // surface it; do not spin silently
     setState('idle');
     scheduleReconnect();
   });
