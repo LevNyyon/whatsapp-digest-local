@@ -204,6 +204,36 @@ async function destroyClient() {
   } catch {}
 }
 
+// Errors that mean the page under a 'ready' client is actually dead: WhatsApp
+// Web reloaded itself (or the page/target crashed), the old puppeteer handles
+// detached, and NO 'disconnected' event will ever fire. The state stays 'ready'
+// while every call fails with one of these until the client is rebuilt.
+export function _isDeadSessionError(e) {
+  return /detached Frame|Session closed|Target closed|Execution context was destroyed/i.test(
+    e?.message || ''
+  );
+}
+
+// One clean recovery: tear down, clear profile locks, re-init. Shared by the
+// watchdog (stuck not-ready) and the dead-session guard (looks ready, page is
+// dead). The `recovering` flag stops recoveries from stacking.
+async function forceRecovery(reason) {
+  if (recovering) return;
+  recovering = true;
+  try {
+    console.error(`[wa] forcing clean recovery: ${reason}`);
+    reconnectAttempts = 0;
+    await destroyClient();
+    cleanupProfile();
+    notReadySince = Date.now(); // give the fresh attempt its own grace window
+    ensureClient();
+  } catch (e) {
+    console.error('[wa] recovery error:', e?.message || e);
+  } finally {
+    recovering = false;
+  }
+}
+
 // Decide whether the watchdog should force a recovery. It acts ONLY on a session
 // that is genuinely stuck not-ready for too long. It NEVER touches a 'ready'
 // session (we never tear down a live connection, the one rule we never break),
@@ -241,21 +271,9 @@ function startWatchdog() {
       })
     )
       return;
-    recovering = true;
-    try {
-      console.error(
-        `[wa] watchdog: stuck in "${state}" (${authed ? 'post' : 'pre'}-auth) for ${Math.round((Date.now() - notReadySince) / 1000)}s, forcing clean recovery`
-      );
-      reconnectAttempts = 0;
-      await destroyClient();
-      cleanupProfile();
-      notReadySince = Date.now(); // give the fresh attempt its own grace window
-      ensureClient();
-    } catch (e) {
-      console.error('[wa] watchdog error:', e?.message || e);
-    } finally {
-      recovering = false;
-    }
+    await forceRecovery(
+      `watchdog: stuck in "${state}" (${authed ? 'post' : 'pre'}-auth) for ${Math.round((Date.now() - notReadySince) / 1000)}s`
+    );
   }, WATCHDOG_INTERVAL_MS);
   watchdogTimer.unref?.(); // never keep the process alive just for the watchdog
 }
@@ -327,7 +345,30 @@ async function mapLimit(items, limit, fn) {
 // is what prevents the "helper got wedged" false alarm.
 const GET_CHATS_TIMEOUT = 40000;
 
-export async function listChats(limit = 30) {
+// The watchdog deliberately never touches a 'ready' session, so a dead page
+// that still reports 'ready' would jam every tool call forever. Catch it at
+// call time instead: a dead-session error kicks off recovery immediately and
+// tells the caller to retry, instead of failing identically until a human
+// resets by hand.
+async function guardDeadSession(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (_isDeadSessionError(e)) {
+      void forceRecovery(`dead session detected: ${e?.message || e}`);
+      throw new Error(
+        `WhatsApp Web reloaded under us (${e.message}). Restarting the session now, retry in about 30 seconds, no reset or QR needed.`
+      );
+    }
+    throw e;
+  }
+}
+
+export const listChats = (...a) => guardDeadSession(() => listChatsRaw(...a));
+export const getMessages = (...a) => guardDeadSession(() => getMessagesRaw(...a));
+export const searchMessages = (...a) => guardDeadSession(() => searchMessagesRaw(...a));
+
+async function listChatsRaw(limit = 30) {
   await ensureReadyOrThrow();
   console.error('[wa] listChats: fetching chat list…');
   const chats = await withTimeout(client.getChats(), GET_CHATS_TIMEOUT, 'getChats');
@@ -345,7 +386,7 @@ export async function listChats(limit = 30) {
     }));
 }
 
-export async function getMessages({
+async function getMessagesRaw({
   hours = 24,
   chatName = null,
   maxChats = 20,
@@ -420,7 +461,7 @@ export async function getMessages({
 // keeps only messages whose text contains all of the query terms, and reports
 // how much it covered (a single tool call has a time budget, so on a big
 // account a search may be partial, the result says so honestly).
-export async function searchMessages({ query, hours = 4320, maxChats = 200 } = {}) {
+async function searchMessagesRaw({ query, hours = 4320, maxChats = 200 } = {}) {
   await ensureReadyOrThrow();
   const q = (query || '').trim();
   if (!q) {
